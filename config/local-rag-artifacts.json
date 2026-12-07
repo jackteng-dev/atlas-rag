@@ -69,6 +69,11 @@
     {
       "path": "work/tools/qdrant/qdrant",
       "sha256": "f1823c24376c4a5f2f665d42dc2f52fe4e537e7c2b070b8ae7da575d83327e3a"
+    },
+    {
+      "path": "work/tools/llama-cuda12/llama-b12242/llama-server",
+      "sha256": "468d310b30ba2df9b1b6e14bf71d110edca1692f8cf85bfdc981c3a6dde9c2bf",
+      "optional": "GPU build (official ghcr.io/ggml-org/llama.cpp full-cuda12-b12242, CUDA 12.8; used only when a GPU device is present)"
     }
   ]
 }

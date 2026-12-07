@@ -118,5 +118,53 @@ class DeploymentSafety(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     deploy.read_config(path)
 
+    def test_gpu_config_shape_is_checked(self):
+        base = {'instance':'atlas','port':18081,'jar':'backend/target/x.jar','store':'data/s.json',
+                'models':{'ports':{'llm':18111,'embedding':18112,'reranker':18113,'qdrant':16333,'grpc':16334}}}
+        path = self.root / 'config.json'
+        good = {'llamaServer':'work/tools/llama-cuda12/llama-b12242/llama-server','layers':{'embedding':99,'reranker':99,'llm':8,'quality':0}}
+        for gpu, error in [(good, None),
+                           ({**good, 'layers':{'llm':-1}}, 'models.gpu'),
+                           ({**good, 'layers':{'vision':4}}, 'models.gpu'),
+                           ({**good, 'layers':{'llm':True}}, 'models.gpu'),
+                           ({**good, 'extra':1}, 'models.gpu'),
+                           ({'layers':{'llm':8}}, 'models.gpu'),
+                           ({**good, 'llamaServer':'../outside/llama-server'}, 'inside this project')]:
+            config = json.loads(json.dumps(base)); config['models']['gpu'] = gpu
+            path.write_text(json.dumps(config))
+            if error is None:
+                self.assertEqual(deploy.read_config(path)['models']['gpu']['layers']['llm'], 8)
+            else:
+                with self.assertRaisesRegex(ValueError, error):
+                    deploy.read_config(path)
+
+    def test_gpu_build_used_only_with_device_and_pinned_sha(self):
+        from unittest import mock
+        binary = self.root / 'llama-server'
+        binary.write_bytes(b'synthetic-gpu-build')
+        relative = str(binary.relative_to(deploy.ROOT))
+        config = {'models':{'gpu':{'llamaServer':relative,'layers':{'llm':8}}}}
+        manifest = {'executables':[{'path':'a','sha256':'0'*64},{'path':'b','sha256':'0'*64},
+                                   {'path':relative,'sha256':hashlib.sha256(b'synthetic-gpu-build').hexdigest()}]}
+        real_read = pathlib.Path.read_text
+        def read_text(path, *args, **kwargs):
+            return json.dumps(manifest) if path.name == 'local-rag-artifacts.json' else real_read(path, *args, **kwargs)
+        def devices(present):
+            return [mock.patch.object(deploy.os.path, 'exists', lambda p: present and p == '/dev/nvidiactl'),
+                    mock.patch.object(pathlib.Path, 'glob', lambda self, pattern: iter([pathlib.Path('/dev/nvidia0')] if present else [])),
+                    mock.patch.object(pathlib.Path, 'read_text', read_text)]
+        def plan(present):
+            patches = devices(present)
+            for p in patches: p.start()
+            try: return deploy.gpu_plan(config)
+            finally:
+                for p in patches: p.stop()
+        self.assertEqual(deploy.gpu_plan({'models':{}})[2], 'NOT_CONFIGURED')
+        self.assertEqual(plan(False), (None, None, 'NO_GPU_DEVICE'))
+        self.assertEqual(plan(True), (binary.resolve(), {'llm':8}, 'GPU'))
+        binary.write_bytes(b'tampered')
+        self.assertEqual(plan(True), (None, None, 'GPU_BUILD_SHA_MISMATCH'))
+        binary.unlink()
+        self.assertEqual(plan(True), (None, None, 'GPU_BUILD_ABSENT'))
 
 if __name__ == '__main__': unittest.main()
