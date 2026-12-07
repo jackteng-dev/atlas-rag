@@ -150,6 +150,10 @@ def build(project,repo,out,source):
                 config['models'].update(threads=2,workDirectory='work/runtime')
                 # Optional on-demand Qwen3 8B (owner 2026-11-11); the host provides the pinned file in the read-only models mount.
                 config['models']['quality']={'file':'work/models/qwen3-8b-q4.gguf','model':'qwen3-8b','port':18114,'idleSeconds':180}
+                # GTX 1050 2 GB offload measured on the host 2026-12-07: embedding+reranker fully, 4B 8 layers, on-demand 8B none
+                # (its prompt processing still uses the GPU). No GPU device in the container = CPU build exactly as before.
+                config['models']['gpu']={'llamaServer':'work/tools/llama-cuda12/llama-b12242/llama-server',
+                                         'layers':{'embedding':99,'reranker':99,'llm':8,'quality':0}}
                 (ctx/'config/homelab.json').write_text(json.dumps(config))
                 dest=ctx/'backend/target'/jar.name;dest.parent.mkdir(parents=True);shutil.copyfile(jar,dest)
             else:

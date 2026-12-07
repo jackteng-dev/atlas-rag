@@ -52,13 +52,22 @@ threads = str(int(os.environ.get('AKA_MODEL_THREADS', min(4, available_cpu))))
 if not 1 <= int(threads) <= 64: raise SystemExit('Model threads must be 1–64')
 common = [str(llama), '--host', '127.0.0.1', '--threads', threads, '--threads-batch', threads,
           '--parallel', '1', '--ctx-size', '4096', '--no-webui']
+# Optional GPU offload (owner 2026-12-07, GTX 1050 2 GB): local-deploy.py sets AKA_GPU_LAYERS only after it verified the
+# pinned CUDA llama-server and found a GPU device. Without it every command line is exactly the CPU one.
+gpu_layers = json.loads(os.environ.get('AKA_GPU_LAYERS') or '{}')
+if set(gpu_layers) - {'embedding', 'reranker', 'llm', 'quality'} or any(type(v) is not int or not 0 <= v <= 999 for v in gpu_layers.values()):
+    raise SystemExit('AKA_GPU_LAYERS must map embedding/reranker/llm/quality to 0–999')
+def ngl(role):
+    return ['--n-gpu-layers', str(gpu_layers[role])] if role in gpu_layers else []
+# The GPU only speeds up prompt processing with larger micro-batches; the sizes measured on the host (2026-12-07) are 512.
+llm_batch = '512' if gpu_layers else '128'
 commands = {
     'embedding': common + ['--port', str(ports['embedding']), '--model', str(ROOT / os.environ.get('AKA_EMBEDDING_MODEL_PATH', 'work/models/bge-m3-q8.gguf')),
-                           '--alias', 'bge-m3', '--embedding', '--pooling', 'cls'],
+                           '--alias', 'bge-m3', '--embedding', '--pooling', 'cls', *ngl('embedding')],
     'reranker': common + ['--port', str(ports['reranker']), '--model', str(ROOT / os.environ.get('AKA_RERANKER_MODEL_PATH', 'work/models/bge-reranker-v2-m3-q8.gguf')),
-                          '--alias', 'bge-reranker-v2-m3', '--embedding', '--pooling', 'rank', '--rerank'],
+                          '--alias', 'bge-reranker-v2-m3', '--embedding', '--pooling', 'rank', '--rerank', *ngl('reranker')],
     'llm': common + ['--port', str(ports['llm']), '--model', str(ROOT / os.environ.get('AKA_LLM_MODEL_PATH', 'work/models/qwen3-4b-q4.gguf')),
-                     '--alias', os.environ.get('AKA_LLM_MODEL', 'qwen3-4b-instruct-2507'), '--batch-size', '128', '--ubatch-size', '128', '--n-predict', '768'],
+                     '--alias', os.environ.get('AKA_LLM_MODEL', 'qwen3-4b-instruct-2507'), '--batch-size', llm_batch, '--ubatch-size', llm_batch, '--n-predict', '768', *ngl('llm')],
     'qdrant': [str(ROOT / os.environ.get('AKA_QDRANT_BIN', 'work/tools/qdrant/qdrant')), '--config-path', str(config)],
 }
 if quality_path:
@@ -73,12 +82,12 @@ ctx-size = 4096
 threads = {threads}
 threads-batch = {threads}
 parallel = 1
-batch-size = 128
-ubatch-size = 128
+batch-size = {llm_batch}
+ubatch-size = {llm_batch}
 n-predict = 768
 reasoning = off
 sleep-idle-seconds = {idle}
-""")
+""" + (f"n-gpu-layers = {gpu_layers['quality']}\n" if 'quality' in gpu_layers else ''))
     commands['quality'] = [str(llama), '--host', '127.0.0.1', '--port', str(ports['quality']), '--models-preset', str(preset),
                            '--models-max', '1', '--no-webui']
 environment = os.environ.copy()
@@ -93,6 +102,7 @@ def stop(_signal, _frame):
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 (WORK / 'model-runtime.pid').write_text(str(os.getpid()) + '\n')
+print('Model runtime mode: ' + ('GPU ' + json.dumps(gpu_layers, sort_keys=True) if gpu_layers else 'CPU'), flush=True)
 try:
     for name, command in commands.items():
         with open(WORK / f'logs/{name}.log', 'ab', buffering=0) as log:

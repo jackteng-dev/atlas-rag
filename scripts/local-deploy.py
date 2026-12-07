@@ -49,6 +49,15 @@ def read_config(path):
             raise ValueError('models.quality.idleSeconds must be 30–3600')
         project_path(quality['file'])
         ports.append(quality['port'])
+    gpu = config['models'].get('gpu')
+    if gpu is not None:
+        # Optional GPU offload (owner 2026-12-07). Older releases ignore this key; without a GPU device it is unused.
+        layers = gpu.get('layers') if isinstance(gpu, dict) else None
+        if set(gpu) - {'llamaServer', 'layers'} or not isinstance(gpu.get('llamaServer'), str) or not isinstance(layers, dict) \
+                or set(layers) - {'embedding', 'reranker', 'llm', 'quality'} \
+                or any(type(v) is not int or not 0 <= v <= 999 for v in layers.values()):
+            raise ValueError('models.gpu needs llamaServer and layers {embedding,reranker,llm,quality: 0–999}')
+        project_path(gpu['llamaServer'])
     if len(ports) != len(set(ports)) or any(type(port) is not int or not 1024 <= port <= 65535 for port in ports):
         raise ValueError('Distinct unprivileged loopback ports required')
     for name in ('jar', 'store'):
@@ -88,6 +97,27 @@ def verify_configured_artifacts(config):
         if verified['qualityFile'] != quality_required:
             raise ValueError('Configured model/runtime checksum mismatch: qualityFile; no component was started')
     return verified
+
+
+def gpu_plan(config):
+    """Return (llama-server path, layers, reason). The GPU build is used only when a GPU device is present and the binary
+    matches its pinned SHA256 in local-rag-artifacts.json; otherwise the CPU build runs exactly as before."""
+    gpu = config['models'].get('gpu')
+    if gpu is None:
+        return None, None, 'NOT_CONFIGURED'
+    if not (os.path.exists('/dev/nvidiactl') and any(pathlib.Path('/dev').glob('nvidia[0-9]*'))):
+        return None, None, 'NO_GPU_DEVICE'
+    binary = project_path(gpu['llamaServer'])
+    if not binary.is_file():
+        return None, None, 'GPU_BUILD_ABSENT'
+    pinned = [item['sha256'] for item in json.loads((ROOT/'config/local-rag-artifacts.json').read_text())['executables']
+              if item['path'] == gpu['llamaServer']]
+    digest = hashlib.sha256()
+    with binary.open('rb') as file:
+        for block in iter(lambda:file.read(1024*1024), b''):digest.update(block)
+    if len(pinned) != 1 or digest.hexdigest() != pinned[0]:
+        return None, None, 'GPU_BUILD_SHA_MISMATCH'
+    return binary, gpu['layers'], 'GPU'
 
 
 def birth(pid):
@@ -191,27 +221,44 @@ def supervise(config, config_path, state_path, token):
         environment.update(AKA_LLM_QUALITY_MODEL_PATH=str(project_path(quality['file'])), AKA_LLM_QUALITY_PORT=str(quality['port']),
             AKA_LLM_QUALITY_MODEL=quality['model'], AKA_LLM_QUALITY_IDLE_SECONDS=str(quality.get('idleSeconds', 180)),
             AKA_QUALITY_LLM_URL=f"http://127.0.0.1:{quality['port']}", AKA_QUALITY_LLM_MODEL=quality['model'])
+    gpu_binary, gpu_layers, gpu_reason = gpu_plan(config)
+    environment.pop('AKA_GPU_LAYERS', None)  # only this supervisor decides GPU mode; never inherit it
+    cpu_environment = dict(environment)
+    if gpu_binary is not None:
+        # Bundled CUDA runtime libraries live next to the pinned binary; the driver library comes from the GPU device mount.
+        environment.update(AKA_LLAMA_SERVER=str(gpu_binary), AKA_GPU_LAYERS=json.dumps(gpu_layers),
+                           LD_LIBRARY_PATH=str(gpu_binary.parent))
     def launch(name, command):
         with open(directory / f'{name}.log', 'ab', buffering=0) as log:
             children[name] = subprocess.Popen(command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     info = {'supervisorPid':os.getpid(), 'birth':birth(os.getpid()), 'token':token, 'configFile':str(config_path),
-            'jarSha256':digest, 'state':'STARTING', 'children':{}, 'reusesModels':models['reuse']}
+            'jarSha256':digest, 'state':'STARTING', 'children':{}, 'reusesModels':models['reuse'],
+            'modelBackend':gpu_reason if not models['reuse'] else 'REUSED'}
     save_state(state_path, info)
     try:
         if not models['reuse']:
             launch('models', [sys.executable, str(ROOT/'scripts/local-model-runtime.py')])
-        for _ in range(120):
+        attempts = 0  # same 120-poll budget as before (not wall-clock), restarted for the CPU fallback
+        while True:
+            attempts += 1
+            if attempts > 120:
+                raise RuntimeError('Model readiness failed; borrowed models are never started or stopped')
             if stopping:
                 return
             ready = health(config)
             if all(ready[name] for name in ('llm','embedding','reranker','qdrant')) and ready.get('quality', True):
                 break
             if any(child.poll() is not None for child in children.values()):
+                if info['modelBackend'] == 'GPU' and 'app' not in children:
+                    # e.g. not enough free video memory: start the same models once more on the CPU build
+                    environment.clear();environment.update(cpu_environment)
+                    info.update(modelBackend='CPU_FALLBACK_AFTER_GPU_START_FAILED');save_state(state_path, info)
+                    launch('models', [sys.executable, str(ROOT/'scripts/local-model-runtime.py')])
+                    attempts = 0
+                    time.sleep(1);continue
                 raise RuntimeError('Owned model runtime exited; inspect logs')
             time.sleep(1)
-        else:
-            raise RuntimeError('Model readiness failed; borrowed models are never started or stopped')
         java = environment.get('AKA_JAVA_BIN') or shutil.which('java')
         if not java:
             raise RuntimeError('Java 21+ required')
