@@ -222,6 +222,7 @@ def supervise(config, config_path, state_path, token):
             AKA_LLM_QUALITY_MODEL=quality['model'], AKA_LLM_QUALITY_IDLE_SECONDS=str(quality.get('idleSeconds', 180)),
             AKA_QUALITY_LLM_URL=f"http://127.0.0.1:{quality['port']}", AKA_QUALITY_LLM_MODEL=quality['model'])
     gpu_binary, gpu_layers, gpu_reason = gpu_plan(config)
+    environment.pop('AKA_GPU_LAYERS', None)  # only this supervisor decides GPU mode; never inherit it
     cpu_environment = dict(environment)
     if gpu_binary is not None:
         # Bundled CUDA runtime libraries live next to the pinned binary; the driver library comes from the GPU device mount.
@@ -238,7 +239,11 @@ def supervise(config, config_path, state_path, token):
     try:
         if not models['reuse']:
             launch('models', [sys.executable, str(ROOT/'scripts/local-model-runtime.py')])
-        for _ in range(120):
+        attempts = 0  # same 120-poll budget as before (not wall-clock), restarted for the CPU fallback
+        while True:
+            attempts += 1
+            if attempts > 120:
+                raise RuntimeError('Model readiness failed; borrowed models are never started or stopped')
             if stopping:
                 return
             ready = health(config)
@@ -250,11 +255,10 @@ def supervise(config, config_path, state_path, token):
                     environment.clear();environment.update(cpu_environment)
                     info.update(modelBackend='CPU_FALLBACK_AFTER_GPU_START_FAILED');save_state(state_path, info)
                     launch('models', [sys.executable, str(ROOT/'scripts/local-model-runtime.py')])
+                    attempts = 0
                     time.sleep(1);continue
                 raise RuntimeError('Owned model runtime exited; inspect logs')
             time.sleep(1)
-        else:
-            raise RuntimeError('Model readiness failed; borrowed models are never started or stopped')
         java = environment.get('AKA_JAVA_BIN') or shutil.which('java')
         if not java:
             raise RuntimeError('Java 21+ required')
