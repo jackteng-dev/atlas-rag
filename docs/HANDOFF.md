@@ -1,5 +1,9 @@
 # 開發交接 — AI Knowledge Assistant / Atlas
 
+## 2026-12-23 共用開發流程
+
+本次僅調整 AGENTS.md 與本交接。短分支先執行 showcase-verify.yml，審查與同版 verify 通過後才能快轉主線。沿用資料契約與部署保護。提交前核對變更範圍與 git diff --check，未在此工作目錄另跑本機建置。測試結果以同版 GitHub Actions 紀錄為準，後續核對發布狀態。
+
 ## 2026-11-08：自動更新端到端驗證（Atlas）
 
 本次只增加此交接段落；不變更應用邏輯、資料庫、帳號、映像 recipe、CI 或部署契約。
